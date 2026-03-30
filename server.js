@@ -2,6 +2,8 @@ const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
+const https = require('https');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -36,10 +38,54 @@ function sanitizeText(text) {
   return t.slice(0, 4000);
 }
 
+/**
+ * Пока процесс запущен, периодически дергаем свой /health по публичному URL.
+ * На Render в переменной RENDER_EXTERNAL_URL уже лежит адрес сервиса.
+ * Интервал по умолчанию 4.5 мин — чаще, чем типичный таймаут простоя бесплатного веб-сервиса.
+ * Если инстанс полностью остановлен, этот код не выполняется — тогда нужен внешний пинг.
+ */
+const KEEPALIVE_MS = Number(process.env.KEEPALIVE_INTERVAL_MS) || 4.5 * 60 * 1000;
+
+function getPublicBaseUrl() {
+  const u =
+    process.env.RENDER_EXTERNAL_URL ||
+    process.env.PUBLIC_URL ||
+    'https://opros-13ru.onrender.com';
+  return String(u).replace(/\/+$/, '');
+}
+
+function pingSelfHealth() {
+  try {
+    const base = getPublicBaseUrl();
+    const url = new URL('/health', base + '/');
+    const lib = url.protocol === 'https:' ? https : http;
+    const req = lib.get(url, (res) => {
+      res.resume();
+    });
+    req.on('error', () => {});
+    req.setTimeout(15000, () => {
+      try {
+        req.destroy();
+      } catch (e) {}
+    });
+  } catch (e) {}
+}
+
+function startKeepAlive() {
+  if (process.env.DISABLE_KEEPALIVE === '1') return;
+  pingSelfHealth();
+  setInterval(pingSelfHealth, KEEPALIVE_MS);
+}
+
 ensureFiles();
 
 app.get('/health', (_req, res) => {
   res.json({ ok: true });
+});
+
+/** OVERSER / UptimeRobot: вставь в монитор URL https://…onrender.com/ping */
+app.get('/ping', (_req, res) => {
+  res.type('text/plain').send('pong');
 });
 
 app.get('/api/stories', (_req, res) => {
@@ -95,6 +141,7 @@ app.put('/api/user-state/:clientId', (req, res) => {
 
 app.use(express.static(__dirname));
 
-app.listen(PORT, () => {
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server started on port ${PORT}`);
+  startKeepAlive();
 });
